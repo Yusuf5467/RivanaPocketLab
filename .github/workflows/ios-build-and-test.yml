@@ -1,1 +1,104 @@
+name: iOS Build & Test (Simülatör - v5)
 
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch: {}
+
+jobs:
+  build-and-test:
+    name: XcodeGen + Derleme + Testler (iOS Simülatör)
+    runs-on: macos-14
+
+    steps:
+      - name: Kaynak kodu çek
+        uses: actions/checkout@v4
+
+      - name: Zip dosyasını aç
+        run: |
+          unzip -o RivanaPocketLab-iOS-v5.zip -x ".github/*"
+          ls -la
+
+      - name: Xcode sürümünü doğrula
+        run: |
+          ls /Applications | grep -i xcode || true
+          xcodebuild -version
+
+      - name: XcodeGen ve xcpretty kurulumu
+        run: |
+          brew install xcodegen
+          gem install xcpretty --no-document
+
+      - name: project.yml'den .xcodeproj üret
+        run: xcodegen generate
+
+      - name: Uygun iOS simülatörünü seç
+        id: sim
+        run: |
+          xcrun simctl list devices available
+          DEST_ID=$(python3 - << 'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          preferred = None
+          fallback = None
+          for runtime, devs in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if not d.get("isAvailable"):
+                      continue
+                  name = d.get("name", "")
+                  if name == "iPhone 11":
+                      preferred = d["udid"]
+                  if fallback is None and "iPhone" in name:
+                      fallback = d["udid"]
+          chosen = preferred or fallback
+          if not chosen:
+              sys.exit("Kullanılabilir iOS simülatörü bulunamadı.")
+          print(chosen)
+          PY
+          )
+          echo "Seçilen simülatör UDID: $DEST_ID"
+          echo "destination=platform=iOS Simulator,id=$DEST_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Derle (xcodebuild build)
+        run: |
+          set -o pipefail
+          if ! xcodebuild build \
+            -project RivanaPocketLab.xcodeproj \
+            -scheme RivanaPocketLab \
+            -destination '${{ steps.sim.outputs.destination }}' \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee build.log | xcpretty; then
+            echo "::error::xcodebuild build başarısız oldu."
+            tail -n 120 build.log || true
+            exit 1
+          fi
+
+      - name: Unit testleri çalıştır (xcodebuild test)
+        run: |
+          set -o pipefail
+          if ! xcodebuild test \
+            -project RivanaPocketLab.xcodeproj \
+            -scheme RivanaPocketLab \
+            -destination '${{ steps.sim.outputs.destination }}' \
+            -configuration Debug \
+            -resultBundlePath TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee test.log | xcpretty --report junit; then
+            echo "::error::xcodebuild test başarısız oldu."
+            tail -n 120 test.log || true
+            exit 1
+          fi
+
+      - name: Build/test loglarını artifact olarak yükle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-and-test-logs
+          path: |
+            build.log
+            test.log
+            TestResults.xcresult
+          retention-days: 14
